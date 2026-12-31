@@ -31,7 +31,46 @@ pub fn ours(vm: &mut Vm, a: A, class: &str) -> NRes {
     let args: Vec<u32> = (0..n).map(|i| a.u(i)).collect();
     Err(Trap::call(to, &args))
 }
-fn dec(h: i64) -> &'static mut Decoder { unsafe { &mut *(h as usize as *mut Decoder) } }
+enum CodecDecoder {
+    Native(Decoder),
+    #[cfg(windows)]
+    Mf(crate::mf_video::MfDecoder),
+}
+impl CodecDecoder {
+    fn fits(&self) -> i32 { match self {
+        Self::Native(d) => if d.size().is_some() { 1 } else if d.bad() > 0 { -1 } else { 0 },
+        #[cfg(windows)] Self::Mf(d) => if d.failed { -1 } else { 1 },
+    } }
+    fn push(&mut self, bytes: &[u8], pts: i64) { match self {
+        Self::Native(d) => d.push(bytes, pts),
+        #[cfg(windows)] Self::Mf(d) => d.push(bytes, pts),
+    } }
+    fn work(&mut self, n: usize) -> bool { match self {
+        Self::Native(d) => d.work(n),
+        #[cfg(windows)] Self::Mf(_) => true,
+    } }
+    fn due(&self) -> bool { match self {
+        Self::Native(d) => d.due(),
+        #[cfg(windows)] Self::Mf(_) => false,
+    } }
+    fn drain(&mut self) { match self {
+        Self::Native(d) => d.drain(),
+        #[cfg(windows)] Self::Mf(d) => d.drain(),
+    } }
+    fn flush(&mut self) { match self {
+        Self::Native(d) => d.flush(),
+        #[cfg(windows)] Self::Mf(d) => d.flush(),
+    } }
+    fn frame(&mut self) -> Option<Rc<Shot>> { match self {
+        Self::Native(d) => d.frame(),
+        #[cfg(windows)] Self::Mf(d) => d.frame(),
+    } }
+    fn failed(&self) -> bool { match self {
+        Self::Native(_) => false,
+        #[cfg(windows)] Self::Mf(d) => d.failed,
+    } }
+}
+fn dec(h: i64) -> &'static mut CodecDecoder { unsafe { &mut *(h as usize as *mut CodecDecoder) } }
 fn pic(h: i64) -> &'static Rc<Shot> { unsafe { &*(h as usize as *const Rc<Shot>) } }
 pub fn register(n: &mut Nats) {
     n.class("Landroid/media/MediaCodecList;");
@@ -62,8 +101,20 @@ pub fn register(n: &mut Nats) {
         "_getFrameAtTime", "_getFrameAtIndex", "_getImageAtIndex", "getThumbnailImageAtIndex"] { n.n(s, meta); }
 
     n.class("Ltinydroid/Codec;");
-    n.n("open", |_, a| Ok(crate::handle(if a.u(0) == 1 { Decoder::hevc() } else { Decoder::new() })));
-    n.n("fits", |_, a| { let d = dec(a.j(0)); Ok(if d.size().is_some() { 1 } else if d.bad() > 0 { -1i64 as u64 } else { 0 }) });
+    n.n("open", |_, a| Ok(crate::handle(CodecDecoder::Native(if a.u(0) == 1 { Decoder::hevc() } else { Decoder::new() }))));
+    n.n("openMf", |_, a| {
+        #[cfg(windows)]
+        {
+            let (w, h, p, n) = (a.u(0), a.u(1), a.j(2), a.u(4) as usize);
+            if p == 0 || n == 0 || n > 65536 { return Ok(0); }
+            let csd = unsafe { std::slice::from_raw_parts(p as usize as *const u8, n) };
+            return Ok(crate::mf_video::MfDecoder::new(w, h, csd).map_or(0, |d| crate::handle(CodecDecoder::Mf(d))));
+        }
+        #[cfg(not(windows))]
+        { let _ = a; Ok(0) }
+    });
+    n.n("failed", |_, a| Ok(dec(a.j(0)).failed() as u64));
+    n.n("fits", |_, a| Ok(dec(a.j(0)).fits() as i64 as u64));
     n.n("close", |_, a| { unsafe { drop(Box::from_raw(dec(a.j(0)))) } Ok(0) });
     n.n("push", |_, a| { dec(a.j(0)).push(unsafe { std::slice::from_raw_parts(a.j(2) as usize as *const u8, a.u(4) as usize) }, a.j(5)); Ok(0) });
     n.n("work", |_, a| Ok(dec(a.j(0)).work(a.u(2) as usize) as u64));
