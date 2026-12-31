@@ -1,0 +1,27 @@
+name: Media Foundation frame tests
+
+on:
+  push:
+    branches: [feature/media-foundation]
+    paths:
+      - 'core/src/video.rs'
+      - 'core/src/video_nv12.rs'
+      - '.github/workflows/mf-frame-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  frame-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test standalone NV12 conversion
+        run: |
+          rustc --edition=2021 --test core/src/video_nv12.rs -o /tmp/nv12-tests
+          /tmp/nv12-tests
+      - name: Test integration with TinyDroid Frame
+        run: cargo test --locked --profile quick -p tinydroid-core --lib nv12
