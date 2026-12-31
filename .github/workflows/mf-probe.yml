@@ -30,6 +30,18 @@ jobs:
           cl /nologo /std:c++17 /EHsc /O2 /MT experiments\media-foundation\mf-probe.cpp /Fe:out\mf-probe.exe /link mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib
           if errorlevel 1 exit /b 1
 
+      - name: Compile experimental bridge DLL and ABI test
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT /LD experiments\media-foundation\mf-bridge.cpp /Fe:out\td-mf.dll /link /IMPLIB:out\td-mf.lib mfplat.lib mfuuid.lib ole32.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT experiments\media-foundation\mf-bridge-test.cpp /Fe:out\mf-bridge-test.exe /link out\td-mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib
+          if errorlevel 1 exit /b 1
+
       - name: Generate and verify synthetic H264 fixtures
         id: samples
         shell: pwsh
@@ -60,12 +72,28 @@ jobs:
             } elseif ($s.field_order -ne 'progressive') { throw "Expected progressive video: $f" }
           }
           $report | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 out/fixtures.json
-          Copy-Item experiments/media-foundation/run-tests.cmd, experiments/media-foundation/README.md, experiments/media-foundation/mf-probe.cpp, LICENSE, NOTICE out/
+          Copy-Item experiments/media-foundation/run-tests.cmd, experiments/media-foundation/README.md, experiments/media-foundation/mf-probe.cpp, experiments/media-foundation/mf-bridge.cpp, experiments/media-foundation/mf-bridge.h, experiments/media-foundation/mf-bridge-test.cpp, LICENSE, NOTICE out/
 
       - name: Try decoding on GitHub Windows runner
         timeout-minutes: 3
         shell: cmd
         run: call out\run-tests.cmd
+
+      - name: Verify decoder bridge ABI
+        if: ${{ !cancelled() && steps.samples.outcome == 'success' }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          Push-Location out
+          try {
+            $failed = $false
+            foreach ($f in @('720p.mp4','1080p.mp4','1080i.mp4')) {
+              "===== $f =====" | Tee-Object -FilePath mf-bridge-report.txt -Append
+              & .\mf-bridge-test.exe $f 2>&1 | Tee-Object -FilePath mf-bridge-report.txt -Append
+              if ($LASTEXITCODE -ne 0) { $failed = $true }
+            }
+            if ($failed) { throw "Bridge ABI test failed" }
+          } finally { Pop-Location }
 
       - name: Upload local test bundle even if runner decoding fails
         if: ${{ !cancelled() && steps.samples.outcome == 'success' }}
