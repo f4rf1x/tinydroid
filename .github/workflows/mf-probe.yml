@@ -1,0 +1,77 @@
+name: Media Foundation probe
+
+on:
+  push:
+    branches: [feature/media-foundation]
+    paths:
+      - 'experiments/media-foundation/**'
+      - '.github/workflows/mf-probe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compile standalone x64 probe
+        shell: cmd
+        run: |
+          mkdir out
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT experiments\media-foundation\mf-probe.cpp /Fe:out\mf-probe.exe /link mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib
+          if errorlevel 1 exit /b 1
+
+      - name: Generate and verify synthetic H264 fixtures
+        id: samples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg installation failed" }
+            $env:Path += ";$env:ChocolateyInstall\bin"
+          }
+          function Encode([string[]]$options) {
+            & ffmpeg -hide_banner -loglevel error -y @options
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg fixture generation failed" }
+          }
+          $common = @('-t','2','-an','-c:v','libx264','-threads','2','-preset','veryfast','-crf','24','-pix_fmt','yuv420p','-profile:v','high','-level:v','4.0')
+          Encode (@('-f','lavfi','-i','testsrc2=size=1280x720:rate=30') + $common + @('out/720p.mp4'))
+          Encode (@('-f','lavfi','-i','testsrc2=size=1920x1080:rate=30') + $common + @('out/1080p.mp4'))
+          Encode (@('-f','lavfi','-i','testsrc2=size=1920x1080:rate=60000/1001','-vf','tinterlace=mode=interleave_top') + $common + @('-flags','+ilme+ildct','-x264-params','tff=1','out/1080i.mp4'))
+          $report = @()
+          foreach ($f in @('720p','1080p','1080i')) {
+            $json = & ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,profile,level,width,height,field_order,r_frame_rate,pix_fmt -of json "out/$f.mp4"
+            if ($LASTEXITCODE -ne 0) { throw "FFprobe failed: $f" }
+            $s = ($json | Out-String | ConvertFrom-Json).streams[0]
+            $report += [pscustomobject]@{ file="$f.mp4"; stream=$s }
+            if ($s.codec_name -ne 'h264' -or $s.pix_fmt -ne 'yuv420p' -or $s.profile -ne 'High' -or $s.level -ne 40) { throw "Unexpected format: $f" }
+            if ($f -eq '1080i') {
+              if ($s.field_order -notin @('tt','bb','tb','bt') -or $s.r_frame_rate -ne '30000/1001') { throw "1080i fixture is not interlaced 29.97fps" }
+            } elseif ($s.field_order -ne 'progressive') { throw "Expected progressive video: $f" }
+          }
+          $report | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 out/fixtures.json
+          Copy-Item experiments/media-foundation/run-tests.cmd, experiments/media-foundation/README.md, experiments/media-foundation/mf-probe.cpp, LICENSE, NOTICE out/
+
+      - name: Try decoding on GitHub Windows runner
+        timeout-minutes: 3
+        shell: cmd
+        run: call out\run-tests.cmd
+
+      - name: Upload local test bundle even if runner decoding fails
+        if: ${{ !cancelled() && steps.samples.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: media-foundation-probe-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
