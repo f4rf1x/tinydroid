@@ -45,6 +45,8 @@ public final class Codec implements Runnable {
     // ---- the decoder: core/src/fw/codec.rs ----
     /** 0: H.264, 1: H.265 */
     static native long open(int kind);
+    static native long openMf(int width, int height, long csd, int size);
+    static native boolean failed(long d);
     /** Were there parameter sets, and does it know everything that they ask for? 0: there were none, 1: yes, -1: no */
     static native int fits(long d);
     static native void close(long d);
@@ -89,6 +91,7 @@ public final class Codec implements Runnable {
     private final Out[] held = new Out[32];
     private int[] dims;
     private long dec;
+    private boolean allowMf;
     private int run; // which start() the thread belongs to; 0: not running
     private int runs;
     private boolean told, rendered, decoding;
@@ -120,6 +123,8 @@ public final class Codec implements Runnable {
         x.format = new HashMap<>();
         for (int i = 0; i < k.length; i++) x.format.put(k[i], v[i]);
         x.surface = s;
+        // Optional fallback for clear AVC only. Never route protected configurations to it.
+        x.allowMf = crypto == null && x.kind == 0 && android.os.SystemProperties.getBoolean("debug.mf", false);
         if (LOG) log(c, "configure " + x.format + " " + s);
     }
     static void native_setSurface(MediaCodec c, Surface s) { if (LOG) log(c, "surface " + s); Codec x = of(c); synchronized (x) { x.surface = s; } }
@@ -127,6 +132,21 @@ public final class Codec implements Runnable {
     private int num(String k, int d) { Object o = format.get(k); return o instanceof Number ? ((Number) o).intValue() : d; }
     static void native_start(MediaCodec c) { of(c).start(); }
     private byte[] csd(int i) { Object o = format.get("csd-" + i); if (!(o instanceof ByteBuffer)) return null; byte[] b = new byte[((ByteBuffer) o).remaining()]; ((ByteBuffer) o).duplicate().get(b); return b; }
+    private long tryMf() {
+        int w = num(MediaFormat.KEY_WIDTH, 0), h = num(MediaFormat.KEY_HEIGHT, 0);
+        byte[] a = csd(0), b = csd(1);
+        int na = a == null ? 0 : a.length, nb = b == null ? 0 : b.length;
+        if (w <= 0 || h <= 0 || na == 0 || na > 65536 || nb > 65536 - na) return 0;
+        long p = mem.allocateMemory(na + nb);
+        try {
+            for (int i = 0; i < na; i++) mem.putByte(p+i, a[i]);
+            for (int i = 0; i < nb; i++) mem.putByte(p+na+i, b[i]);
+            long d = openMf(w,h,p,na+nb);
+            if (d != 0) android.util.Log.i("Codec", "Using experimental Windows Media Foundation AVC decoder");
+            else android.util.Log.w("Codec", "Windows Media Foundation fallback unavailable");
+            return d;
+        } finally { mem.freeMemory(p); }
+    }
     private synchronized void start() {
         if (gone) throw new IllegalStateException("codec is released already");
         if (kind >= FILMS) { if (ear == 0) ear = Tune.start(MIMES[kind], num(MediaFormat.KEY_SAMPLE_RATE, 44100), num(MediaFormat.KEY_CHANNEL_COUNT, 2), csd(0), csd(1)); if (ear == 0) throw new IllegalStateException("start failed"); }
@@ -135,8 +155,12 @@ public final class Codec implements Runnable {
             for (int i = 0; i < 3; i++) { Object o = format.get("csd-" + i); if (o instanceof ByteBuffer) { byte[] b = new byte[((ByteBuffer) o).remaining()]; ((ByteBuffer) o).duplicate().get(b); long p = mem.allocateMemory(b.length + 1); for (int k = 0; k < b.length; k++) mem.putByte(p + k, b[k]); push(dec, p, b.length, 0); mem.freeMemory(p); } }
             work(dec, 1);
             // ten bits for a sample, for example: the app has to know now that it needs something else
-            if (fits(dec) < 0) { close(dec); dec = 0; throw new IllegalStateException("start failed: " + MIMES[kind] + " of a kind that this decoder does not know"); }
+            if (fits(dec) < 0) {
+                close(dec); dec = allowMf ? tryMf() : 0;
+                if (dec == 0) throw new IllegalStateException("start failed: " + MIMES[kind] + " of a kind that this decoder does not know");
+            }
         }
+        if (dec != 0 && failed(dec)) throw new IllegalStateException("Windows AVC decoder failed to reset");
         if (in == 0) {
             int n = num(MediaFormat.KEY_MAX_INPUT_SIZE, 0);
             if (kind >= FILMS) n = Math.max(n, 32 << 10); else if (n <= 0) n = Math.max(256 << 10, num(MediaFormat.KEY_WIDTH, 1280) * num(MediaFormat.KEY_HEIGHT, 720) * 3 / 4);
@@ -252,6 +276,10 @@ public final class Codec implements Runnable {
                 decoding = false;
                 notifyAll();
                 if (run != id) return;
+                if (failed(d)) {
+                    android.util.Log.e("Codec", "Experimental Windows AVC decoder failed; stopping codec");
+                    run = 0; notifyAll(); return;
+                }
                 if (i != null) free(i.i);
                 for (long f; (f = next(d)) != 0; ) { Out o = new Out(); o.f = f; o.time = time(f); add(o); }
                 if (last) { Out o = new Out(); o.time = i.time; o.flags = MediaCodec.BUFFER_FLAG_END_OF_STREAM; add(o); }
