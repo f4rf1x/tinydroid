@@ -13,7 +13,32 @@ permissions:
   contents: read
 
 jobs:
+  mf-dll:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile optional Media Foundation DLL
+        shell: cmd
+        run: |
+          mkdir mf-out
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT /LD experiments\media-foundation\mf-bridge.cpp /Fe:mf-out\td-mf.dll /link /IMPLIB:mf-out\td-mf.lib mfplat.lib mfuuid.lib ole32.lib
+          if errorlevel 1 exit /b 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: td-mf-dll
+          path: mf-out/td-mf.dll
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: mf-dll
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -42,10 +67,24 @@ jobs:
           bash tools/dev/setup.sh -y
           bash tools/dev/java.sh
 
+      - name: Download the optional decoder
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: td-mf-dll
+          path: mf-out
+
       - name: Build Windows package
         run: |
           mkdir -p out
           bash tools/dist-win.sh image out/tinydroid-windows-x86_64.zip
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile('out/tinydroid-windows-x86_64.zip', 'a', compression=zipfile.ZIP_DEFLATED) as z:
+              z.write('mf-out/td-mf.dll', 'tinydroid-windows/td-mf.dll')
+              z.write('experiments/media-foundation/TINYDROID-TEST.md', 'tinydroid-windows/TINYDROID-TEST.md')
+          with zipfile.ZipFile('out/tinydroid-windows-x86_64.zip') as z:
+              assert z.testzip() is None
+          PY
           cp LICENSE out/LICENSE.txt
           cp NOTICE out/NOTICE.txt
           (cd out && sha256sum *.zip *.tar.gz LICENSE.txt NOTICE.txt > SHA256SUMS)
