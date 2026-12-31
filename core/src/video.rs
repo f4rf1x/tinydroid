@@ -7,6 +7,8 @@
 //! player gets is a promise. And later the contents, a little ahead of what somebody looks at;
 //! until then a picture is a few kilobytes of packed data.
 use crate::ghost;
+#[path = "video_nv12.rs"]
+mod nv12;
 use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -83,6 +85,19 @@ pub struct Frame {
     pub motion: OnceCell<Box<dyn Any>>,
 }
 impl Frame {
+    /// Import an already-decoded NV12 frame. Preserve coded dimensions and display crop,
+    /// convert interleaved U/V to planar U then V, and keep the timestamp in microseconds.
+    /// Source planes can have different positive strides. Interlacing and color conversion
+    /// are handled by the caller; this function only copies the pixel layout.
+    pub fn from_nv12(w: usize, h: usize, crop: [usize; 4], y_stride: usize, uv_stride: usize,
+        y: &[u8], uv: &[u8], pts: i64, full: bool, bt709: bool) -> Option<Rc<Frame>> {
+        let layout = nv12::Layout::new(w, h, crop, y_stride, uv_stride, y, uv)?;
+        let mut frame = Rc::new(Frame { w, h, crop, px: Px::new(layout.size()), pts, full, bt709,
+            vu: false, done: Cell::new(true), ..Default::default() });
+        frame.px.open(&*frame);
+        layout.copy(y, uv, &mut Rc::get_mut(&mut frame)?.px)?;
+        Some(frame)
+    }
     /// Somebody looks at this picture: it has to be there now, and the next ones are due soon.
     pub fn look(&self) {
         let c = match self.core.upgrade() { Some(c) => c, None => return };
@@ -335,4 +350,22 @@ impl Core {
     fn kept(&mut self) { for f in std::mem::take(&mut self.real.told().out) { if f.given.get() > 0 { self.owed -= 1; } } for f in std::mem::take(&mut self.real.told().lost) { self.lost(&f); } }
     /// There is nothing from which this picture could be made: it stays grey.
     fn lost(&mut self, f: &Frame) { f.px.open(f); unsafe { std::ptr::write_bytes(f.px.p.get() as *mut u8, 128, f.px.n); } f.done.set(true); if f.given.get() > 0 { self.owed -= 1; } }
+}
+
+#[cfg(test)]
+mod nv12_frame_tests {
+    use super::*;
+    #[test]
+    fn nv12_frame_preserves_metadata_and_pixels() {
+        let _aside = Aside::new();
+        let y = [1, 2, 3, 4, 9, 9, 5, 6, 7, 8];
+        let uv = [10, 20, 30, 40];
+        let f = Frame::from_nv12(4, 2, [2, 0, 2, 2], 6, 4, &y, &uv, 123456, true, true).unwrap();
+        assert_eq!(f.crop, [2, 0, 2, 2]);
+        assert_eq!(f.pts, 123456);
+        assert!(f.full && f.bt709 && f.done.get() && !f.vu);
+        assert_eq!(f.plane(1), (8, 2));
+        assert_eq!(f.plane(2), (10, 2));
+        assert_eq!(&*f.px, &[1, 2, 3, 4, 5, 6, 7, 8, 10, 30, 20, 40]);
+    }
 }
