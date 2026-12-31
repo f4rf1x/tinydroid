@@ -1,0 +1,61 @@
+name: Build Windows (experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      accept_android_sdk_license:
+        description: 'I have read and accept the Android SDK License Agreement'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Verify SDK license acceptance
+        env:
+          SDK_ACCEPTED: ${{ inputs.accept_android_sdk_license }}
+        run: |
+          if [ "$SDK_ACCEPTED" != "true" ]; then
+            echo "::error::Read https://developer.android.com/studio/terms and accept the SDK license before running this workflow."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang lld openjdk-17-jdk-headless e2fsprogs zip unzip curl python3 ca-certificates
+          rustup target add x86_64-pc-windows-gnu
+          pip install --quiet --require-hashes -r tools/dev/zig.txt
+
+      - name: Prepare Android image and Java components
+        run: |
+          bash tools/dev/setup.sh -y
+          bash tools/dev/java.sh
+
+      - name: Build Windows package
+        run: |
+          mkdir -p out
+          bash tools/dist-win.sh image out/tinydroid-windows-x86_64.zip
+          cp LICENSE out/LICENSE.txt
+          cp NOTICE out/NOTICE.txt
+          (cd out && sha256sum *.zip *.tar.gz LICENSE.txt NOTICE.txt > SHA256SUMS)
+          ls -lh out
+
+      - name: Upload Windows package and license materials
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tinydroid-windows-x64-${{ github.sha }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
