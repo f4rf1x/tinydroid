@@ -127,6 +127,18 @@ public final class Codec implements Runnable {
     private int num(String k, int d) { Object o = format.get(k); return o instanceof Number ? ((Number) o).intValue() : d; }
     static void native_start(MediaCodec c) { of(c).start(); }
     private byte[] csd(int i) { Object o = format.get("csd-" + i); if (!(o instanceof ByteBuffer)) return null; byte[] b = new byte[((ByteBuffer) o).remaining()]; ((ByteBuffer) o).duplicate().get(b); return b; }
+    /** Diagnostic only: bounded hexadecimal prefix of codec configuration data. */
+    private static String debugCsd(byte[] data) {
+        if (data == null) return "absent";
+        StringBuilder hex = new StringBuilder();
+        final String digits = "0123456789abcdef";
+        for (int i = 0; i < Math.min(data.length, 256); i++) {
+            int v = data[i] & 255;
+            hex.append(digits.charAt(v >>> 4)).append(digits.charAt(v & 15));
+        }
+        if (data.length > 256) hex.append("...");
+        return hex.toString();
+    }
     private synchronized void start() {
         if (gone) throw new IllegalStateException("codec is released already");
         if (kind >= FILMS) { if (ear == 0) ear = Tune.start(MIMES[kind], num(MediaFormat.KEY_SAMPLE_RATE, 44100), num(MediaFormat.KEY_CHANNEL_COUNT, 2), csd(0), csd(1)); if (ear == 0) throw new IllegalStateException("start failed"); }
@@ -135,7 +147,13 @@ public final class Codec implements Runnable {
             for (int i = 0; i < 3; i++) { Object o = format.get("csd-" + i); if (o instanceof ByteBuffer) { byte[] b = new byte[((ByteBuffer) o).remaining()]; ((ByteBuffer) o).duplicate().get(b); long p = mem.allocateMemory(b.length + 1); for (int k = 0; k < b.length; k++) mem.putByte(p + k, b[k]); push(dec, p, b.length, 0); mem.freeMemory(p); } }
             work(dec, 1);
             // ten bits for a sample, for example: the app has to know now that it needs something else
-            if (fits(dec) < 0) { close(dec); dec = 0; throw new IllegalStateException("start failed: " + MIMES[kind] + " of a kind that this decoder does not know"); }
+            if (fits(dec) < 0) {
+                if (LOG && kind == 0) {
+                    android.util.Log.w("Codec", "AVC rejected: csd-0=" + debugCsd(csd(0))
+                            + " csd-1=" + debugCsd(csd(1)));
+                }
+                close(dec); dec = 0; throw new IllegalStateException("start failed: " + MIMES[kind] + " of a kind that this decoder does not know");
+            }
         }
         if (in == 0) {
             int n = num(MediaFormat.KEY_MAX_INPUT_SIZE, 0);
